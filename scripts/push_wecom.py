@@ -1,9 +1,13 @@
 """Push info-hub daily/weekly Markdown reports to a WeCom (企业微信) group bot webhook.
 
 Pure Python standard library implementation.
-By default, sends the full report as phone-friendly paginated Markdown messages
-(each strictly <= 3950 UTF-8 bytes, under WeCom's 4096-byte limit) so users can
-read every item directly inside mobile WeCom without opening a .md attachment.
+Sends clean, phone-friendly Markdown messages (strictly <= 3950 UTF-8 bytes per
+message, under WeCom's 4096-byte limit) with technical/ops noise stripped out
+so busy readers can scan everything directly in WeCom chat (typically 1-2 messages).
+
+Supports both:
+- New slimmed format (`## 今日 3 句话`, `## AI 与科技`, `## 国际与财经`, `## 今日加餐：1 词 + 1 招 Prompt`)
+- Legacy format (`## 今日要点`, `## 详细条目`, `- 摘要:`)
 
 Optional flags:
 - --dry-run     Preview all chunks and byte counts without sending.
@@ -37,6 +41,8 @@ MAX_MARKDOWN_BYTES = 3950
 HARD_LIMIT_BYTES = 4096
 SEND_INTERVAL_SECONDS = 0.6
 PLACEHOLDER_MARKERS = ("请替换", "YOUR_KEY", "REPLACE_ME", "<key>", "xxx")
+NOISE_H2_PREFIXES = ("待补抓", "给用户的建议")
+NOISE_H3_PREFIXES = ("本次补充来源状态", "待补抓", "给用户的建议")
 
 
 def configure_stdio() -> None:
@@ -130,10 +136,21 @@ def utf8_len(text: str) -> int:
     return len(text.encode("utf-8"))
 
 
+def is_noise_heading(heading: str, prefixes: tuple[str, ...]) -> bool:
+    return any(heading.startswith(p) for p in prefixes)
+
+
+def is_item_start_line(line: str) -> bool:
+    stripped = line.strip()
+    return any(
+        stripped.startswith(p)
+        for p in ("- **发生了什么**", "- 发生了什么:", "- 发生了什么：", "- 摘要:", "- 摘要：")
+    )
+
+
 def format_source_line(raw_value: str) -> str:
-    """Turn raw URLs in '- 来源:' into compact clickable WeCom Markdown links."""
+    """Turn raw URLs in legacy '- 来源:' into compact clickable WeCom Markdown links."""
     urls = [m.group(0).rstrip(".,;；，。、)") for m in re.finditer(r"https?://[^\s<>\"'`；;，,）)]+", raw_value)]
-    # Extract trailing parenthetical note such as (发布时间:...) or (抓取时间:...)
     note_match = re.search(r"[（(]((?:发布时间|抓取时间)[^）)]*)[）)]", raw_value)
     note = f"（{note_match.group(1).strip()}）" if note_match else ""
     if not urls:
@@ -147,7 +164,10 @@ def format_source_line(raw_value: str) -> str:
 
 def format_item_bullet(line: str) -> str:
     stripped = line.strip()
-    for field in ("摘要", "为什么重要", "与我的关联", "可信度", "来源"):
+    # Keep already-formatted slimmed bullets (e.g. - **发生了什么**：... / - **影响**：...) as-is
+    if stripped.startswith("- **发生了什么**") or stripped.startswith("- **影响**"):
+        return stripped
+    for field in ("发生了什么", "影响", "摘要", "为什么重要", "与我的关联", "可信度", "来源"):
         for sep in (":", "："):
             prefix = f"- {field}{sep}"
             if stripped.startswith(prefix):
@@ -164,22 +184,10 @@ def parse_daily_blocks(meta: dict[str, str], body: str) -> tuple[str, list[str]]
     title_base = f"每日简报 | {date_str}" if date_str else "每日简报"
 
     blocks: list[str] = []
-    # Compact header metadata block
-    meta_parts: list[str] = []
-    if iso_week:
-        meta_parts.append(f"周次：{iso_week}")
-    window_start = meta.get("window_start", "")
-    window_end = meta.get("window_end", "")
-    if window_start and window_end:
-        ws = window_start[:16].replace("T", " ")
-        we = window_end[:16].replace("T", " ")
-        meta_parts.append(f"窗口：{ws} ~ {we}")
-
     lines = body.splitlines()
     i = 0
     item_no = 0
     pending_cat = ""
-    in_generic_section = False
 
     def flush_with_pending(content: str) -> None:
         nonlocal pending_cat
@@ -189,7 +197,6 @@ def parse_daily_blocks(meta: dict[str, str], body: str) -> tuple[str, list[str]]
         else:
             blocks.append(content)
 
-    # Reserve slot 0 for metadata once we know final item count
     while i < len(lines):
         stripped = lines[i].strip()
         if not stripped:
@@ -197,17 +204,22 @@ def parse_daily_blocks(meta: dict[str, str], body: str) -> tuple[str, list[str]]
             continue
 
         if stripped.startswith("## "):
-            in_generic_section = False
             heading = stripped[3:].strip()
+            if is_noise_heading(heading, NOISE_H2_PREFIXES):
+                j = i + 1
+                while j < len(lines) and not lines[j].strip().startswith("## "):
+                    j += 1
+                i = j
+                continue
             if heading == "详细条目":
                 i += 1
                 continue
-            if heading.startswith("补充"):
+            if heading in ("AI 与科技", "国际与财经") or heading.startswith("补充"):
                 pending_cat = f"## 【{heading}】"
                 i += 1
                 continue
 
-            # Collect lines until next ## heading
+            # Regular H2 section (e.g., 今日 3 句话 / 今日要点 / 今日加餐：1 词 + 1 招 Prompt)
             sec_lines = [f"## {heading}"]
             j = i + 1
             while j < len(lines) and not lines[j].strip().startswith("## "):
@@ -221,12 +233,19 @@ def parse_daily_blocks(meta: dict[str, str], body: str) -> tuple[str, list[str]]
 
         if stripped.startswith("### "):
             heading = stripped[4:].strip()
+            if is_noise_heading(heading, NOISE_H3_PREFIXES):
+                k = i + 1
+                while k < len(lines) and not (
+                    lines[k].strip().startswith("### ") or lines[k].strip().startswith("## ")
+                ):
+                    k += 1
+                i = k
+                continue
+
             j = i + 1
             while j < len(lines) and not lines[j].strip():
                 j += 1
-            is_item = j < len(lines) and (
-                lines[j].strip().startswith("- 摘要:") or lines[j].strip().startswith("- 摘要：")
-            )
+            is_item = j < len(lines) and is_item_start_line(lines[j])
             if is_item:
                 item_no += 1
                 item_lines = [f"**{item_no}. {heading}**"]
@@ -242,7 +261,6 @@ def parse_daily_blocks(meta: dict[str, str], body: str) -> tuple[str, list[str]]
                 i = k
                 continue
             else:
-                # Category heading or sub-section (e.g., AI-模型与产品 / 本次补充来源状态与待补抓)
                 sub_lines: list[str] = []
                 k = j
                 while k < len(lines):
@@ -253,68 +271,74 @@ def parse_daily_blocks(meta: dict[str, str], body: str) -> tuple[str, list[str]]
                         sub_lines.append(cur)
                     k += 1
                 if sub_lines:
-                    # Category with note or sub-section with bullets
-                    prefix = f"## 【{heading}】"
-                    if pending_cat:
-                        block_text = f"{pending_cat}\n{prefix}\n" + "\n".join(sub_lines)
-                        pending_cat = ""
-                    else:
-                        block_text = f"{prefix}\n" + "\n".join(sub_lines)
-                    blocks.append(block_text)
+                    # Skip legacy filler notes like '- 注:...'
+                    non_note = [l for l in sub_lines if not re.match(r"^-\s*注[:：]", l)]
+                    if non_note:
+                        prefix = f"## 【{heading}】"
+                        if pending_cat:
+                            blocks.append(f"{pending_cat}\n{prefix}\n" + "\n".join(non_note))
+                            pending_cat = ""
+                        else:
+                            blocks.append(f"{prefix}\n" + "\n".join(non_note))
                 else:
-                    # Attach category heading to next item block so it's never orphaned
                     cat_line = f"## 【{heading}】"
                     pending_cat = f"{pending_cat}\n{cat_line}" if pending_cat else cat_line
                 i = k
                 continue
 
-        # Any standalone line outside headings
         flush_with_pending(stripped)
         i += 1
 
     if pending_cat:
         blocks.append(pending_cat)
 
-    meta_parts.append(f"共 {item_no} 条")
-    failed = meta.get("sources_failed", "").strip("[] ")
-    meta_block = "> " + " · ".join(meta_parts)
-    if failed:
-        # Keep brief so header stays compact on phone
-        meta_block += f"\n> 受限/未抓来源：{failed}"
-    blocks.insert(0, meta_block)
+    # Clean, noise-free metadata subtitle (no sources_failed / ops logs!)
+    meta_parts: list[str] = []
+    if iso_week:
+        meta_parts.append(iso_week)
+    if item_no > 0:
+        meta_parts.append(f"共 {item_no} 条")
+    if meta_parts:
+        blocks.insert(0, "> " + " · ".join(meta_parts))
     return title_base, blocks
 
 
 def parse_weekly_blocks(meta: dict[str, str], body: str) -> tuple[str, list[str]]:
     iso_week = meta.get("iso_week", "").strip()
-    title_base = f"每周趋势总结 | {iso_week}" if iso_week else "每周趋势总结"
+    title_base = f"每周趋势 | {iso_week}" if iso_week else "每周趋势"
 
     blocks: list[str] = []
-    meta_parts: list[str] = []
-    if meta.get("data_coverage"):
-        meta_parts.append(f"数据覆盖：{meta['data_coverage']}")
-    if meta.get("data_cutoff"):
-        meta_parts.append(f"截止：{meta['data_cutoff'][:16].replace('T', ' ')}")
-    if meta_parts:
-        blocks.append("> " + " · ".join(meta_parts))
+    coverage = meta.get("data_coverage", "").strip()
+    if coverage:
+        blocks.append(f"> 覆盖：{coverage}")
 
-    cur_lines: list[str] = []
-    for raw in body.splitlines():
-        stripped = raw.strip()
+    lines = body.splitlines()
+    i = 0
+    while i < len(lines):
+        stripped = lines[i].strip()
         if not stripped:
-            if cur_lines:
-                blocks.append("\n".join(cur_lines))
-                cur_lines = []
+            i += 1
             continue
-        if stripped.startswith("## ") or stripped.startswith("### "):
-            if cur_lines:
-                blocks.append("\n".join(cur_lines))
-                cur_lines = []
-            cur_lines.append(stripped)
-        else:
-            cur_lines.append(stripped)
-    if cur_lines:
-        blocks.append("\n".join(cur_lines))
+        if stripped.startswith("## "):
+            heading = stripped[3:].strip()
+            if is_noise_heading(heading, NOISE_H2_PREFIXES):
+                j = i + 1
+                while j < len(lines) and not lines[j].strip().startswith("## "):
+                    j += 1
+                i = j
+                continue
+            sec_lines = [stripped]
+            j = i + 1
+            while j < len(lines) and not lines[j].strip().startswith("## "):
+                cur = lines[j].strip()
+                if cur:
+                    sec_lines.append(cur)
+                j += 1
+            blocks.append("\n".join(sec_lines))
+            i = j
+            continue
+        blocks.append(stripped)
+        i += 1
 
     return title_base, blocks
 
@@ -332,7 +356,6 @@ def split_oversized_block(block: str, budget: int) -> list[str]:
                 parts.append("\n".join(cur))
                 cur = []
                 used = 0
-            # Character-safe fallback slice
             buf = ""
             for ch in line:
                 if utf8_len(buf + ch) > budget:
@@ -346,7 +369,7 @@ def split_oversized_block(block: str, budget: int) -> list[str]:
         elif used + line_cost > budget:
             parts.append("\n".join(cur))
             cur = [line]
-            used = utf8_len(line)
+            used = line_cost
         else:
             cur.append(line)
             used += line_cost
